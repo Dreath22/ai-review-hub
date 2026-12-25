@@ -1,21 +1,42 @@
 [config]
-# 1. Primary model (runs first)
-model = "gemini/gemini-2.5-flash"
+# Primary: Gemini free tier. AI Studio free tier still includes Flash and Flash-Lite;
+# Pro models were removed from the free tier on 2026-04-01.
+# Docs: https://docs.pr-agent.ai/usage-guide/configuration_options/
+model = "gemini/gemini-3.5-flash"
 
-# 2. Ordered fallback ladder (tried top-to-bottom on rate limit or error)
+# Ordered fallback ladder. LiteLLM walks this top-to-bottom on 429 or provider error.
+# Every OpenRouter entry below is from a provider whose published policy is
+# "no training" (or "no training / no routine retention") as of the latest
+# OpenRouter data-policy snapshot.
 fallback_models = [
-  "gemini/gemini-2.5-flash-lite",
-  "openrouter/google/gemini-2.0-flash-exp:free",
-  "openrouter/meta-llama/llama-3.3-70b-instruct:free",
-  "openrouter/qwen/qwen-2.5-coder-32b-instruct:free"
+  # Gemini free-tier fallback (separate quota from OpenRouter)
+  "gemini/gemini-3.5-flash-lite",
+
+  # OpenRouter :free ladder — privacy-safe providers first
+  "openrouter/google/gemma-4-31b-it:free",          # Google AI Studio — no training
+  "openrouter/google/gemma-4-26b-a4b-it:free",      # Google AI Studio — no training
+  "openrouter/z-ai/glm-5.3:free",                   # Decart — no training / no routine retention
+  "openrouter/xingchen-agi/xing4.0-29b-a4b:free",   # Phala — no training
+  "openrouter/cohere/north-mini-code:free"          # Cohere — no training
 ]
 
 # Keep reviews fast and focused
 verbosity_level = 1
 use_repo_settings_file = true
 
+# Defense in depth: instruction files (AGENTS.md / CLAUDE.md) are also read from the
+# default branch, never from the PR head. See:
+# https://docs.pr-agent.ai/usage-guide/additional_configurations/
+repo_context_from_default_branch = true
+
 [pr_reviewer]
 require_score_review = true
 require_security_review = true
 require_tests_review = false
-num_code_suggestions = 4
+
+[pr_code_suggestions]
+# PR-Agent's real key is num_code_suggestions_per_chunk, not num_code_suggestions.
+# Issue: https://github.com/The-PR-Agent/pr-agent/issues/3331
+# The /improve tool reads this from [pr_code_suggestions], not [pr_reviewer].
+num_code_suggestions_per_chunk = 4
+max_suggestions_per_file = 4
