@@ -14,52 +14,97 @@ permissions:
   contents: read
 
 jobs:
+  # Explicitly fail unsupported pull_request_target callers instead of
+  # skipping every job and appearing to pass.
+  reject_unsupported_event:
+    name: Reject unsupported event
+    if: github.event_name == 'pull_request_target'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Fail on pull_request_target
+        run: |
+          echo "::error::pull_request_target is not supported. Use pull_request instead."
+          exit 1
+
   secret_gate:
     name: Deterministic Secret Gate
+    if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
 
-      - name: Block leaked keys in diff
+      - name: Fetch PR refs and scan added lines
+        env:
+          BASE_REF: ${{ github.event.pull_request.base.ref || 'main' }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
         run: |
-          BASE_REF="${{ github.event.pull_request.base.ref || 'main' }}"
-          git fetch origin "$BASE_REF" --depth=1 || true
-          DIFF=$(git diff "origin/$BASE_REF"...HEAD -U0 | grep '^+' | grep -v '^+++' || true)
+          set -euo pipefail
+
+          if [ -z "${PR_NUMBER:-}" ]; then
+            echo "::error::No pull request number available; cannot scan."
+            exit 1
+          fi
+
+          # Full history is already present from checkout (fetch-depth: 0).
+          # Do NOT use --depth=1 here: it truncates history and removes the
+          # merge base, which makes the three-dot diff fail on most PRs.
+          git fetch origin "${BASE_REF}"
+          git fetch origin "pull/${PR_NUMBER}/head:pr-head"
+
+          if ! git diff "origin/${BASE_REF}"...pr-head -U0 > /tmp/pr.diff; then
+            echo "::error::git diff failed; cannot verify added lines."
+            exit 1
+          fi
+
+          DIFF=$(grep '^+' /tmp/pr.diff | grep -v '^+++' || true)
+
           if echo "$DIFF" | grep -E -q '(AIza[0-9A-Za-z_-]{35}|sk-[a-zA-Z0-9]{20,}|ghp_[a-zA-Z0-9]{36}|-----BEGIN (RSA |EC |OPENSSH )?PRIVATE KEY-----)'; then
             echo "::error::CRITICAL: Potential secret detected in added lines."
             exit 1
           fi
+          echo "Secret scan passed."
 
   ai_review:
-    name: AI Review (Ladder Fallback)
+    name: AI Review (Free-Tier Ladder)
     needs: secret_gate
+    # always() lets ai_review run when secret_gate was skipped (issue_comment).
+    # For pull_request, we still require the gate to have succeeded.
+    # Fork pull_request events are excluded because they do not receive secrets.
     if: |
+      always() &&
       github.event.sender.type != 'Bot' &&
-      (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+      (
+        (github.event_name == 'issue_comment' && github.event.issue.pull_request != null) ||
+        (
+          github.event_name == 'pull_request' &&
+          github.event.pull_request.head.repo.full_name == github.repository &&
+          needs.secret_gate.result == 'success'
+        )
+      )
     runs-on: ubuntu-latest
     steps:
-      # 1. Load your central model ladder list from ai-review-hub
-      - name: Fetch central model ladder
+      - name: Checkout PR code
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Checkout hub config
         uses: actions/checkout@v4
         with:
           repository: ${{ github.repository_owner }}/ai-review-hub
           sparse-checkout: .pr_agent.toml
+          path: hub-config
 
-      # 2. Run the ladder (automatically walks through fallback_models)
-      - name: Run PR Agent Ladder
-        id: run_ladder
-        continue-on-error: true
-        uses: Codium-ai/pr-agent@main
+      - name: Copy hub config to workspace root
+        run: cp hub-config/.pr_agent.toml .pr_agent.toml
+
+      - name: Run PR Agent
+        uses: Codium-ai/pr-agent@4ebd5c5333c6ef21509e7304d27969eb825e6f22
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          GOOGLE_AI_STUDIO.GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
-          OPENAI.KEY: ${{ secrets.OPENROUTER_API_KEY }}
-          OPENAI.API_BASE: "https://openrouter.ai"
-
-      # 3. Clean status check (reports INCOMPLETE instead of silent fail if entire ladder is rate-limited)
-      - name: Check ladder outcome
-        if: steps.run_ladder.outcome == 'failure'
-        run: |
-          echo "::warning::INCOMPLETE: All models in the fallback ladder were rate-limited or unavailable."
+          GOOGLE_AI_STUDIO__GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          OPENAI__KEY: ${{ secrets.OPENROUTER_API_KEY }}
+          OPENAI__API_BASE: "https://openrouter.ai/api/v1"
+          GITHUB_ACTION_CONFIG.PR_ACTIONS: '["opened", "reopened", "ready_for_review", "synchronize"]'
