@@ -1,0 +1,21 @@
+[config]
+# 1. Primary model (runs first)
+model = "gemini/gemini-2.5-flash"
+
+# 2. Ordered fallback ladder (tried top-to-bottom on rate limit or error)
+fallback_models = [
+  "gemini/gemini-2.5-flash-lite",
+  "openrouter/google/gemini-2.0-flash-exp:free",
+  "openrouter/meta-llama/llama-3.3-70b-instruct:free",
+  "openrouter/qwen/qwen-2.5-coder-32b-instruct:free"
+]
+
+# Keep reviews fast and focused
+verbosity_level = 1
+use_repo_settings_file = true
+
+[pr_reviewer]
+require_score_review = true
+require_security_review = true
+require_tests_review = false
+num_code_suggestions = 4
