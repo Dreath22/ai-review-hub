@@ -105,6 +105,5 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GOOGLE_AI_STUDIO__GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
-          OPENAI__KEY: ${{ secrets.OPENROUTER_API_KEY }}
-          OPENAI__API_BASE: "https://openrouter.ai/api/v1"
+          OPENROUTER__KEY: ${{ secrets.OPENROUTER_API_KEY }}
           GITHUB_ACTION_CONFIG.PR_ACTIONS: '["opened", "reopened", "ready_for_review", "synchronize"]'
