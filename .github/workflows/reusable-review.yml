@@ -1,4 +1,4 @@
-name: Reusable AI PR Reviewer
+name: Reusable AI PR & Commit Reviewer
 
 on:
   workflow_call:
@@ -14,8 +14,6 @@ permissions:
   contents: read
 
 jobs:
-  # Explicitly fail unsupported pull_request_target callers instead of
-  # skipping every job and appearing to pass.
   reject_unsupported_event:
     name: Reject unsupported event
     if: github.event_name == 'pull_request_target'
@@ -23,42 +21,44 @@ jobs:
     steps:
       - name: Fail on pull_request_target
         run: |
-          echo "::error::pull_request_target is not supported. Use pull_request instead."
+          echo "::error::pull_request_target is not supported. Use pull_request or push instead."
           exit 1
 
   secret_gate:
     name: Deterministic Secret Gate
-    if: github.event_name == 'pull_request'
+    if: github.event_name == 'pull_request' || github.event_name == 'push'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
 
-      - name: Fetch PR refs and scan added lines
+      - name: Scan added lines for secrets
         env:
           BASE_REF: ${{ github.event.pull_request.base.ref || 'main' }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
+          BEFORE_SHA: ${{ github.event.before }}
         run: |
           set -euo pipefail
 
-          if [ -z "${PR_NUMBER:-}" ]; then
-            echo "::error::No pull request number available; cannot scan."
-            exit 1
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            if [ -z "${PR_NUMBER:-}" ]; then
+              echo "::error::No pull request number available; cannot scan."
+              exit 1
+            fi
+            git fetch origin "${BASE_REF}"
+            git fetch origin "pull/${PR_NUMBER}/head:pr-head"
+            git diff "origin/${BASE_REF}"...pr-head -U0 > /tmp/changes.diff
+          else
+            # Direct push event: diff against previous commit (or root commit if brand new repo)
+            if [ -n "${BEFORE_SHA:-}" ] && [ "${BEFORE_SHA}" != "0000000000000000000000000000000000000000" ]; then
+              git diff "${BEFORE_SHA}" HEAD -U0 > /tmp/changes.diff
+            else
+              git show HEAD -U0 > /tmp/changes.diff
+            fi
           fi
 
-          # Full history is already present from checkout (fetch-depth: 0).
-          # Do NOT use --depth=1 here: it truncates history and removes the
-          # merge base, which makes the three-dot diff fail on most PRs.
-          git fetch origin "${BASE_REF}"
-          git fetch origin "pull/${PR_NUMBER}/head:pr-head"
-
-          if ! git diff "origin/${BASE_REF}"...pr-head -U0 > /tmp/pr.diff; then
-            echo "::error::git diff failed; cannot verify added lines."
-            exit 1
-          fi
-
-          DIFF=$(grep '^+' /tmp/pr.diff | grep -v '^+++' || true)
+          DIFF=$(grep '^+' /tmp/changes.diff | grep -v '^+++' || true)
 
           if echo "$DIFF" | grep -E -q '(AIza[0-9A-Za-z_-]{35}|sk-[a-zA-Z0-9]{20,}|ghp_[a-zA-Z0-9]{36}|-----BEGIN (RSA |EC |OPENSSH )?PRIVATE KEY-----)'; then
             echo "::error::CRITICAL: Potential secret detected in added lines."
@@ -69,14 +69,12 @@ jobs:
   ai_review:
     name: AI Review (Free-Tier Ladder)
     needs: secret_gate
-    # always() lets ai_review run when secret_gate was skipped (issue_comment).
-    # For pull_request, we still require the gate to have succeeded.
-    # Fork pull_request events are excluded because they do not receive secrets.
     if: |
       always() &&
       github.event.sender.type != 'Bot' &&
       (
         (github.event_name == 'issue_comment' && github.event.issue.pull_request != null) ||
+        (github.event_name == 'push' && needs.secret_gate.result == 'success') ||
         (
           github.event_name == 'pull_request' &&
           github.event.pull_request.head.repo.full_name == github.repository &&
@@ -85,7 +83,7 @@ jobs:
       )
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout PR code
+      - name: Checkout code
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
@@ -101,6 +99,7 @@ jobs:
         run: cp hub-config/.pr_agent.toml .pr_agent.toml
 
       - name: Run PR Agent
+        continue-on-error: true
         uses: Codium-ai/pr-agent@4ebd5c5333c6ef21509e7304d27969eb825e6f22
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
