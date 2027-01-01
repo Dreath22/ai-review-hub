@@ -5,9 +5,11 @@
 model = "gemini/gemini-3.5-flash"
 
 # Ordered fallback ladder. LiteLLM walks this top-to-bottom on 429 or provider error.
+# The OpenRouter entries are only kept by the workflow when OPENROUTER_API_KEY is set.
 # Every OpenRouter entry below is from a provider whose published policy is
 # "no training" (or "no training / no routine retention") as of the latest
-# OpenRouter data-policy snapshot.
+# OpenRouter data-policy snapshot. Only set OPENROUTER_API_KEY if your policy
+# allows code diffs to be sent to these third-party free-tier providers.
 fallback_models = [
   # Gemini free-tier fallback (separate quota from OpenRouter)
   "gemini/gemini-3.5-flash-lite",
@@ -22,12 +24,23 @@ fallback_models = [
 
 # Keep reviews fast and focused
 verbosity_level = 1
-use_repo_settings_file = true
+
+# The reviewer settings come from this hub file only. Repository-level
+# .pr_agent.toml files must not change the model, fallback ladder, or review policy.
+use_repo_settings_file = false
+use_global_settings_file = false
 
 # Defense in depth: instruction files (AGENTS.md / CLAUDE.md) are also read from the
 # default branch, never from the PR head. See:
 # https://docs.pr-agent.ai/usage-guide/additional_configurations/
+repo_context_files = ["AGENTS.md", "CLAUDE.md"]
 repo_context_from_default_branch = true
+
+[github_action_config]
+# Run automatic review on new commits pushed to an open pull request.
+pr_actions = ["opened", "reopened", "ready_for_review"]
+handle_push_trigger = true
+push_commands = ["/review"]
 
 [pr_reviewer]
 require_score_review = true
@@ -35,8 +48,6 @@ require_security_review = true
 require_tests_review = false
 
 [pr_code_suggestions]
-# PR-Agent's real key is num_code_suggestions_per_chunk, not num_code_suggestions.
+# PR-Agent reads this key from [pr_code_suggestions], not [pr_reviewer].
 # Issue: https://github.com/The-PR-Agent/pr-agent/issues/3331
-# The /improve tool reads this from [pr_code_suggestions], not [pr_reviewer].
 num_code_suggestions_per_chunk = 4
-max_suggestions_per_file = 4

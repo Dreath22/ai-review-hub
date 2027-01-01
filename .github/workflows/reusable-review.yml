@@ -8,59 +8,98 @@ on:
       OPENROUTER_API_KEY:
         required: false
 
-permissions:
-  issues: write
-  pull-requests: write
-  contents: read
+# Deny all permissions by default. Each job grants only what it needs.
+permissions: {}
 
 jobs:
   reject_unsupported_event:
     name: Reject unsupported event
-    if: github.event_name == 'pull_request_target'
+    # Supported events: pull_request, push, issue_comment.
+    # pull_request_target and every other event fail here instead of passing silently.
+    if: ${{ !contains(fromJSON('["pull_request", "push", "issue_comment"]'), github.event_name) }}
     runs-on: ubuntu-latest
+    permissions: {}
     steps:
-      - name: Fail on pull_request_target
+      - name: Fail on unsupported event
+        env:
+          EVENT_NAME: ${{ github.event_name }}
         run: |
-          echo "::error::pull_request_target is not supported. Use pull_request or push instead."
+          echo "::error::Event '${EVENT_NAME}' is not supported. Use pull_request, push, or issue_comment. Do not use pull_request_target."
           exit 1
 
   secret_gate:
     name: Deterministic Secret Gate
     if: github.event_name == 'pull_request' || github.event_name == 'push'
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
+          persist-credentials: false
 
       - name: Scan added lines for secrets
         env:
-          BASE_REF: ${{ github.event.pull_request.base.ref || 'main' }}
+          EVENT_NAME: ${{ github.event_name }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
           BEFORE_SHA: ${{ github.event.before }}
+          COMMIT_SHA: ${{ github.sha }}
         run: |
           set -euo pipefail
 
-          if [ "${{ github.event_name }}" = "pull_request" ]; then
-            if [ -z "${PR_NUMBER:-}" ]; then
-              echo "::error::No pull request number available; cannot scan."
+          work=$(mktemp -d)
+          diff_file="$work/changes.diff"
+
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            if [ -z "${PR_NUMBER:-}" ] || [ -z "${BASE_REF:-}" ]; then
+              echo "::error::Missing pull request metadata; cannot scan."
               exit 1
             fi
-            git fetch origin "${BASE_REF}"
-            git fetch origin "pull/${PR_NUMBER}/head:pr-head"
-            git diff "origin/${BASE_REF}"...pr-head -U0 > /tmp/changes.diff
-          else
-            # Direct push event: diff against previous commit (or root commit if brand new repo)
-            if [ -n "${BEFORE_SHA:-}" ] && [ "${BEFORE_SHA}" != "0000000000000000000000000000000000000000" ]; then
-              git diff "${BEFORE_SHA}" HEAD -U0 > /tmp/changes.diff
-            else
-              git show HEAD -U0 > /tmp/changes.diff
+
+            # Fetch full refs (never depth=1) so the three-dot diff can find the merge base.
+            if ! git fetch --no-tags --force origin "refs/heads/${BASE_REF}:refs/remotes/origin/${BASE_REF}"; then
+              echo "::error::Cannot fetch base branch '${BASE_REF}'; refusing to skip the secret scan."
+              exit 1
             fi
+            if ! git fetch --no-tags --force origin "refs/pull/${PR_NUMBER}/head:refs/remotes/pr-head"; then
+              echo "::error::Cannot fetch pull request #${PR_NUMBER} head; refusing to skip the secret scan."
+              exit 1
+            fi
+
+            if ! base=$(git merge-base "refs/remotes/origin/${BASE_REF}" "refs/remotes/pr-head"); then
+              echo "::error::Cannot find merge base for the pull request; refusing to skip the secret scan."
+              exit 1
+            fi
+            head="refs/remotes/pr-head"
+          else
+            # Direct push event: diff against the previous commit, or the empty tree for a new branch.
+            if [ -n "${BEFORE_SHA:-}" ] && [ "${BEFORE_SHA}" != "0000000000000000000000000000000000000000" ]; then
+              if ! git cat-file -e "${BEFORE_SHA}^{commit}" 2>/dev/null; then
+                if ! git fetch --no-tags origin "${BEFORE_SHA}"; then
+                  echo "::error::Cannot fetch previous commit '${BEFORE_SHA}'; refusing to skip the secret scan."
+                  exit 1
+                fi
+              fi
+              base="${BEFORE_SHA}"
+            else
+              base=$(git mktree </dev/null)
+            fi
+            head="${COMMIT_SHA}"
           fi
 
-          DIFF=$(grep '^+' /tmp/changes.diff | grep -v '^+++' || true)
+          if ! git diff --no-color --unified=0 "$base" "$head" > "$diff_file"; then
+            echo "::error::Failed to compute the diff; refusing to skip the secret scan."
+            exit 1
+          fi
 
-          if echo "$DIFF" | grep -E -q '(AIza[0-9A-Za-z_-]{35}|sk-[a-zA-Z0-9]{20,}|ghp_[a-zA-Z0-9]{36}|-----BEGIN (RSA |EC |OPENSSH )?PRIVATE KEY-----)'; then
+          added_file="$work/added.txt"
+          if ! grep -E '^\+' "$diff_file" | grep -v -E '^\+\+\+' > "$added_file"; then
+            : # No added lines.
+          fi
+
+          if grep -E -q '(AIza[0-9A-Za-z_-]{35}|sk-[a-zA-Z0-9]{20,}|ghp_[a-zA-Z0-9]{36}|-----BEGIN (RSA |EC |OPENSSH )?PRIVATE KEY-----)' "$added_file"; then
             echo "::error::CRITICAL: Potential secret detected in added lines."
             exit 1
           fi
@@ -74,7 +113,6 @@ jobs:
       github.event.sender.type != 'Bot' &&
       (
         (github.event_name == 'issue_comment' && github.event.issue.pull_request != null) ||
-        (github.event_name == 'push' && needs.secret_gate.result == 'success') ||
         (
           github.event_name == 'pull_request' &&
           github.event.pull_request.head.repo.full_name == github.repository &&
@@ -82,27 +120,44 @@ jobs:
         )
       )
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      issues: write
+      pull-requests: write
     steps:
-      - name: Checkout code
-        uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-
+      # The reviewer uses the GitHub API, so it does not check out the PR code.
       - name: Checkout hub config
         uses: actions/checkout@v4
         with:
-          repository: ${{ github.repository_owner }}/ai-review-hub
-          sparse-checkout: .pr_agent.toml
+          repository: Dreath22/ai-review-hub
+          ref: main
           path: hub-config
+          persist-credentials: false
 
-      - name: Copy hub config to workspace root
-        run: cp hub-config/.pr_agent.toml .pr_agent.toml
+      - name: Prepare reviewer config
+        env:
+          HAS_OPENROUTER_KEY: ${{ secrets.OPENROUTER_API_KEY != '' }}
+        run: |
+          set -euo pipefail
+          cfg="hub-config/.pr_agent.toml"
+          if [ ! -f "$cfg" ]; then
+            echo "::error::Hub reviewer config (.pr_agent.toml) not found."
+            exit 1
+          fi
+          # Drop third-party OpenRouter fallbacks when no key is configured.
+          if [ "${HAS_OPENROUTER_KEY}" != "true" ]; then
+            grep -v -E '^[[:space:]]*"openrouter/' "$cfg" > "${cfg}.tmp"
+            mv "${cfg}.tmp" "$cfg"
+          fi
 
       - name: Run PR Agent
-        continue-on-error: true
         uses: Codium-ai/pr-agent@4ebd5c5333c6ef21509e7304d27969eb825e6f22
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GOOGLE_AI_STUDIO__GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           OPENROUTER__KEY: ${{ secrets.OPENROUTER_API_KEY }}
-          GITHUB_ACTION_CONFIG.PR_ACTIONS: '["opened", "reopened", "ready_for_review", "synchronize"]'
+          # Load the reviewer settings from the checked-out hub config and ignore
+          # any .pr_agent.toml from the reviewed repository.
+          config.extra_config_url: /github/workspace/hub-config/.pr_agent.toml
+          config.use_repo_settings_file: "false"
+          config.use_global_settings_file: "false"
